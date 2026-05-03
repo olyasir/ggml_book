@@ -326,6 +326,60 @@ int main(int argc, char ** argv) {
 }
 ```
 
+### 5.3.1 mmap and the tensor info loop
+
+Two parts of this program are worth slowing down for: the single `mmap` call that opens the file for the rest of the program, and the per-tensor loop that walks the tensor info table. Everything else is byte-pushing.
+
+#### A short detour into `mmap`
+
+The line that gives the rest of the code its working surface is
+
+```c
+const uint8_t * base = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+```
+
+The contract is simple to state and easy to misread. After the call, `base` is a pointer such that `base[i]` is the *i*-th byte of the file. The whole file — all four-and-a-half gigabytes of a Q4_K_M Llama-3 — is now visible in the process's address space, and you can index into it like an ordinary array.
+
+What does *not* happen is the interesting part. The kernel does not read four-and-a-half gigabytes from disk. It does not allocate four-and-a-half gigabytes of physical memory. All it does is record, in the page tables for this process, that the address range starting at `base` is backed by this file. Disk is touched only when you dereference a pointer in that range: the CPU traps on a page that has not been loaded yet, the kernel fault handler reads the corresponding 4 KB page from disk into the page cache, fixes up the page table, and your dereference completes. If you only ever read the metadata and the tensor info table — the first few megabytes — only those few pages are ever brought in, no matter how big the file is. This is *demand paging*, and it is what makes GGUF's "header at the front, weights at the back" layout cheap to inspect.
+
+The second property that makes `mmap` essential rather than merely convenient is eviction. Because the kernel knows where each page came from on disk, it can drop pages from RAM under memory pressure and re-fault them in later if you touch them again. A 4 GB file mapped on a machine with 8 GB of RAM does not "consume" 4 GB in any committed sense — it consumes whatever portion you actually walk through, and the rest evaporates as soon as the kernel needs the pages for something else. Two processes mapping the same model file share the same physical pages, so the second `llama-cli` you start pays essentially no memory cost for the weights.
+
+The flags used here are the conservative ones for a reader. `PROT_READ` makes the mapping read-only; any attempt to write through `base` is a segfault. `MAP_PRIVATE` says that *if* the mapping were writable, writes would be copy-on-write into anonymous pages and would never propagate back to the file. Together they guarantee we cannot accidentally damage the model. The `0` at the end is the offset within the file at which the mapping begins; we want byte zero. On Windows the equivalent dance is `CreateFileMapping` followed by `MapViewOfFile`, which is why most cross-platform loaders wrap this call in a thin abstraction.
+
+The reason GGUF goes to the trouble of aligning the tensor data section to 32 (or 64) bytes is precisely so that the pointer `tdata + ti[i].offset` is suitable for direct use by aligned SIMD loads. With the file mmapped and the data aligned, a quantization kernel can read the raw bytes of a tensor straight out of the page cache. There is no `read()` call, no userspace buffer, no `memcpy` from disk into a heap allocation — *the pointer is the data*. This is the property that the rest of the ggml stack quietly depends on.
+
+When the program is done it calls `munmap(base, fsize)` to drop the mapping. Forgetting that call leaks address space (not RAM, since the kernel reclaims pages on process exit anyway), but it is good hygiene in any program that opens more than one file in its lifetime.
+
+#### The tensor info loop, line by line
+
+By the time control reaches
+
+```c
+for (uint64_t i = 0; i < n_tensor; i++) {
+    rd_str(&c, &ti[i].name, &ti[i].nlen);
+    ti[i].n_dims = rd_u32(&c);
+    for (uint32_t d = 0; d < ti[i].n_dims; d++) ti[i].dims[d] = rd_u64(&c);
+    ti[i].dtype  = rd_u32(&c);
+    ti[i].offset = rd_u64(&c);
+}
+```
+
+the cursor `c.p` has been advanced past the magic, the version, the two counts, and the entire key-value metadata block, and now sits on the first byte of the tensor info table. The table is exactly `n_tensor` variable-length records placed back to back — no separator, no per-record length prefix at the table level. The reader knows to stop after `n_tensor` iterations because that count came from the header.
+
+Each record describes one tensor and is parsed in five steps.
+
+`rd_str(&c, &ti[i].name, &ti[i].nlen)` reads the tensor's name. In GGUF a string is a length-prefixed UTF-8 blob: an 8-byte little-endian length followed by that many bytes, with no NUL terminator. Two details matter here. First, `ti[i].name` is set to a pointer *into the mapped region*, not to a freshly allocated buffer; `rd_str` does not copy. Second, the length is carried separately in `nlen`, so when we eventually print a name we use `printf("%.*s", (int) ti[i].nlen, ti[i].name)` to honor it. The whole loop never copies a single byte of name data — the `tinfo_t` records are just bookmarks back into the file.
+
+`ti[i].n_dims = rd_u32(&c)` reads the rank of the tensor. GGUF caps this at 4, the same `GGML_MAX_DIMS` that ggml itself uses, which is why `tinfo_t` declares `dims[4]`. The inner `for` loop then reads exactly `n_dims` 64-bit dimensions. The slots beyond `n_dims` stay as the zero that `calloc` left them. A 2-D weight matrix like `token_embd.weight` shows up as `dims[0]=320, dims[1]=32000, dims[2..3]=0`.
+
+`ti[i].dtype = rd_u32(&c)` reads the storage dtype. This is the `ggml_type` enum: `0` is F32, `1` is F16, `2` is Q4_0, `12` is Q4_K, and so on. Chapter 7 enumerates the full set. The reader does not need to understand the dtypes in order to walk the table — it only needs to remember the value. The byte size of a tensor depends on both the shape and the dtype's row-block layout, which is information we do not need until we actually want to dequantize.
+
+`ti[i].offset = rd_u64(&c)` reads the tensor's offset *within the data section*, not within the file. This is a deliberate choice: it lets the format tolerate small whole-file rewrites without recomputing every per-tensor offset. Insert a few bytes of metadata at the front, recompute `data_off` once at load time, and every `tdata + ti[i].offset` keeps pointing at the right bytes. The per-tensor offsets are independent of whatever lives above the data section.
+
+After the five reads, the cursor has advanced by exactly the size of the record — variable, because the name length varies — and is positioned on the first byte of the next record. No bookkeeping is needed beyond letting the cursor walk forward; the schema is self-synchronizing in the same way the metadata block was.
+
+A subtle point about cost: the loop allocates `n_tensor * sizeof(tinfo_t)` bytes on the heap, which for a 700-tensor model is about 50 KB, and otherwise touches only the few pages of the mapped file that hold the tensor info table. Tensor *data* is never read in this loop. That is why the program prints its table essentially instantly even on a 70 B parameter file: the giant tail of the file is in the mapping but unbrowsed, and the kernel never had any reason to fetch it.
+
 This is enough to read any well-formed GGUF v3 file. Run it on the TinyStories file from Chapter 2:
 
 ```

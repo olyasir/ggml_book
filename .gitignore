@@ -12,3 +12,12 @@ venv/
 .idea/
 *.swp
 .DS_Store
+
+# Built example binaries
+code/examples/*/mini_gguf
+code/examples/*/q3_toy
+code/examples/*/q4_0_dot
+code/examples/*/tiny_mlp
+code/examples/*/build/
+code/bench/bench_kernel
+code/companion/models/
