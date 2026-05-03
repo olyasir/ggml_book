@@ -1,0 +1,14 @@
+# Build artifact (regenerable from build_pdf.py)
+ggml_in_practice.html
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editor
+.vscode/
+.idea/
+*.swp
+.DS_Store
